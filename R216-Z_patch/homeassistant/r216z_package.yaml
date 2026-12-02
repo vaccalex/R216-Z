@@ -90,8 +90,74 @@ template:
       - name: "R216-Z Ultimo reboot"
         unique_id: r216z_last_reboot
         state: "{{ (trigger.json.get('last_reboot') or 'n/d')[:255] }}"
+      - name: "R216-Z Banda"
+        unique_id: r216z_band
+        icon: mdi:radio-tower
+        # field names differ between firmwares (e.g. "LTE BAND 20", "WCDMA 900")
+        state: >-
+          {{ trigger.json.get('wan_active_band') or trigger.json.get('lte_band')
+             or trigger.json.get('lte_ca_pcell_band') or none }}
+      - name: "R216-Z Cella"
+        unique_id: r216z_cell
+        icon: mdi:antenna
+        state: "{{ trigger.json.get('cell_id') or none }}"
+      - name: "R216-Z Dispositivi collegati"
+        unique_id: r216z_clients
+        icon: mdi:devices
+        state_class: measurement
+        state: "{{ trigger.json.get('clients') | int(none) }}"
+        attributes:
+          elenco: "{{ trigger.json.get('client_list') }}"
+          nomi_dhcp: "{{ trigger.json.get('dhcp_hosts') }}"
+          # connections opened by LAN clients at push time, "proto/port STATE=n"
+          connessioni: "{{ trigger.json.get('lan_conns') }}"
+      - name: "R216-Z Traffico dall'avvio"
+        unique_id: r216z_wan_since_boot
+        device_class: data_size
+        unit_of_measurement: MB
+        state_class: total_increasing
+        state: >-
+          {% set rx = trigger.json.get('wan_rx_bytes') | float(none) %}
+          {% set tx = trigger.json.get('wan_tx_bytes') | float(none) %}
+          {{ ((rx + tx) / 1e6) | round(3) if rx is not none and tx is not none else none }}
+      - name: "R216-Z Batteria"
+        unique_id: r216z_battery
+        device_class: battery
+        unit_of_measurement: "%"
+        state_class: measurement
+        state: "{{ trigger.json.get('battery_vol_percent') | int(none) }}"
+        attributes:
+          in_carica: "{{ trigger.json.get('battery_charging') == '1' }}"
+      - name: "R216-Z Temperatura processore"
+        unique_id: r216z_temp_cpu
+        device_class: temperature
+        unit_of_measurement: "°C"
+        state_class: measurement
+        state: "{{ trigger.json.get('temp_cpu') | int(none) }}"
+      - name: "R216-Z Temperatura radio"
+        unique_id: r216z_temp_pa
+        device_class: temperature
+        unit_of_measurement: "°C"
+        state_class: measurement
+        state: "{{ trigger.json.get('temp_pa') | int(none) }}"
 
 automation:
+  # Messages from the modem (notify.sh: status, forwarded SMS, SMS command replies, update results)
+  - id: r216z_message
+    alias: "R216-Z messaggio"
+    mode: queued
+    triggers:
+      - trigger: webhook
+        webhook_id: "__WEBHOOK_ID___evt"
+        allowed_methods: [POST]
+        local_only: false
+    actions:
+      # change notify.notify to your notifier (e.g. WhatsApp, mobile app)
+      - action: notify.notify
+        data:
+          title: "{{ trigger.json.get('title', 'R216-Z') }}"
+          message: "{{ trigger.json.get('message', '') }}"
+
   - id: r216z_offline_alert
     alias: "R216-Z offline"
     triggers:

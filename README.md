@@ -1,4 +1,205 @@
-# R216-Z
+# R216-Z: unattended 4G modem with Home Assistant monitoring
+
+Fork of [cosote/R216-Z](https://github.com/cosote/R216-Z) for a Vodafone R216-Z (ZTE MF910) that runs
+unattended in a place that is hard to reach: an underground garage, providing internet to a single
+device (an EV wallbox) on a small data plan. The original reconnect patch is kept; on top of it:
+
+- **macOS installer** (`R216-Z_patch_macos.sh`), equivalent to the Windows `.bat`
+- **Home Assistant monitoring**: the modem pushes its status to a webhook every few minutes
+  (signal, band, cell, traffic, battery, temperatures, connected clients and their connections)
+- **Notifications** (reboots, forwarded SMS, command replies) through Home Assistant, e.g. to WhatsApp
+- **SMS commands**, including **remote updates and one-off scripts** that need no USB access,
+  with hash verification and automatic rollback
+- Fixes and hardening of the reconnect loop (see [Changes to the reconnect script](#changes-to-the-reconnect-script))
+
+The device is behind the operator's CGNAT, so nothing can connect to it: everything is initiated by
+the modem (HTTPS pushes) or by SMS.
+
+```
+            HTTPS push every 5 min (status)             ┌──────────────────────┐
+ ┌─────────┐ ──────────────────────────────────────────▶│ Home Assistant       │──▶ dashboard, alerts
+ │ R216-Z  │  HTTPS push (notifications, "_evt" webhook)│ webhook + /local/    │──▶ WhatsApp / notify
+ │ modem   │ ──────────────────────────────────────────▶│                      │
+ │         │ ◀───── downloads update.sh / run.sh ───────│ /local/r216z/        │◀── publish_update.sh
+ └─────────┘                                            └──────────────────────┘      (from the computer)
+      ▲  "PIN UPDATE <sha256>" / "PIN RUN <sha256>" / "PIN STATUS" ...
+      └──────────────────────────── SMS from the allowed phone number
+```
+
+## Files
+
+| File (in `R216-Z_patch/`) | Runs on | Purpose |
+|---|---|---|
+| `R216-Z_patch_macos.sh` | computer | Installer: enables ADB, pushes the scripts, writes `/etc/ppp_reconnect.conf`, optional APN and battery-watchdog changes |
+| `ppp_reconnect.sh` | modem | Main loop: reconnects, reboots when internet is gone, SMS polling, Home Assistant pushes |
+| `ha_push.sh` | modem | Status push to the Home Assistant webhook, and notification push (`event`) |
+| `notify.sh` | modem | Sends a notification via Home Assistant (or email), rate limited |
+| `sms_email_forward.sh` | modem | Reads SMS: executes commands, forwards the others as notifications |
+| `remote_update.sh` | modem | `UPDATE` / `RUN` / `ROLLBACK`: download, hash check, backup, rollback |
+| `publish_update.sh` | computer | Builds an update or one-off script, uploads it to Home Assistant, prints the SMS to send |
+| `adb_via_wifi.sh` | computer | Enables ADB by joining the modem Wi-Fi briefly (when the USB network is not usable) |
+| `diag_traffic.sh` | modem | Who uses mobile data: interface counters and connection table over an interval |
+| `homeassistant/r216z_package.yaml` | Home Assistant | Package with the webhook sensors and the notification automation |
+| `local.env.example` | computer | Template for `local.env` (personal settings, not in git) |
+
+## Installation (macOS)
+
+Requirements: `brew install --cask android-platform-tools` (adb); curl is preinstalled.
+The modem admin password must be the default `admin`.
+
+1. Connect the modem via USB. macOS gets an address on the modem network (`192.168.0.x`) through
+   the USB network interface; if not, join the modem Wi-Fi (or use `adb_via_wifi.sh`).
+2. `cd R216-Z_patch && ./R216-Z_patch_macos.sh` and answer the questions: reconnect script, SSH mode,
+   SMS command PIN and allowed numbers, data alert, Home Assistant URL (a webhook id is generated),
+   daily reboot, APN list, battery watchdog.
+3. The installer writes `homeassistant/r216z_package.local.yaml` (with the real webhook id, ignored
+   by git): copy it to Home Assistant `/config/packages/` and restart Home Assistant.
+   Replace `notify.notify` in the automations with your notifier.
+4. Reboot the modem when asked.
+
+Other modes:
+
+```sh
+./R216-Z_patch_macos.sh adb                 # only enable ADB (maintenance)
+./R216-Z_patch_macos.sh daily-reboot 4      # daily reboot after 04:00 (or: off)
+./R216-Z_patch_macos.sh remove              # uninstall
+```
+
+ADB can also be enabled with three HTTP calls, which is what the `adb` mode does:
+`LOGIN` → `LOGIN_EXCLUSIVE` → `USB_MODE_SWITCH usb_mode=6` on `/goform/goform_set_cmd_process`.
+The USB mode resets at every reboot.
+
+## Configuration: `/etc/ppp_reconnect.conf` on the modem
+
+Written by the installer, sourced by all scripts. Main options (defaults in `ppp_reconnect.sh`):
+
+| Option | Default | Meaning |
+|---|---|---|
+| `INTERNET_ERROR_REBOOT_AT` | `3` | Reboot after this many failed internet checks (one every 5 min) |
+| `DAILY_REBOOT`, `DAILY_REBOOT_OFFSET` | `0` | Daily reboot and its time (seconds after midnight UTC) |
+| `SSH_MODE` | `off` | `off`, `lan` (only from `LAN_SUBNET`) or `all` |
+| `DATA_ALERT_GB` | `0` | Notify once a month when monthly traffic reaches this many GB |
+| `SMS_CMD_PIN`, `SMS_CMD_NUMBERS` | empty | Enables SMS commands; allowed sender numbers (international format) |
+| `HA_HOST`, `HA_PORT`, `HA_WEBHOOK_ID`, `HA_TLS_OPTS` | empty | Home Assistant endpoint (pushes disabled without `HA_WEBHOOK_ID`) |
+| `HA_PUSH_SEC` | `900` | Push interval in seconds |
+| `LAN_RST_INVALID` | `1` | Answer packets of dead LAN connections with a TCP reset (see below) |
+| `DNS_FLUSH_ON_RECONNECT` | `1` | Reload the dnsmasq cache when the mobile connection or internet returns |
+| `NOTIFY_IP_CHANGE` | `0` | Notify public IP changes (noisy behind CGNAT) |
+| `WIFI_BOUNCE_CMD` | empty | Override for the `WIFI` SMS command |
+
+## SMS commands
+
+Send `<PIN> <COMMAND>` from an allowed number. Replies and results arrive as notifications.
+An SMS that does not start with the PIN is forwarded as a normal message.
+
+| Command | Needs internet | Effect |
+|---|---|---|
+| `STATUS` | yes (kept until online) | Uptime, network, signal, IP, monthly traffic, last log lines |
+| `REBOOT` | no | Reboot |
+| `CONNECT` | no | Reconnect the mobile data connection |
+| `WIFI` | no | Disconnect all Wi-Fi clients (`hostapd_cli deauthenticate`): they reconnect from scratch |
+| `UPDATE <sha256>` | yes | Install a published update, with automatic rollback |
+| `RUN <sha256>` | yes | Run a published one-off script, send back its output |
+| `ROLLBACK` | no | Restore the files saved by the last `UPDATE` and reboot |
+
+## Remote updates and one-off scripts
+
+Personal settings for the helper scripts go in `R216-Z_patch/local.env` (copy `local.env.example`):
+ssh alias of the Home Assistant host, container name, public URL.
+
+```sh
+./publish_update.sh ha_push.sh sms_email_forward.sh   # update: these files go to /etc/
+./publish_update.sh -x change_conf.sh                 # update: run a snippet (e.g. a sed on the conf)
+./publish_update.sh -r diagnose.sh                    # one-off script, output comes back
+```
+
+The script uploads the file to Home Assistant `/config/www/r216z/` (served as `/local/r216z/`),
+checks that the public URL serves exactly that file and prints the SMS to send, e.g.
+`PIN UPDATE 24f0710a347e00a5` (first 16 hex digits of the sha256).
+
+On the modem (`remote_update.sh`):
+
+- **UPDATE**: download over HTTPS, refuse unless the sha256 matches, syntax check, back up the patch
+  files to `/etc/r216z_backup`, run the payload (files are written as `.new`, checked, then moved
+  into place), restart the main loop, then wait for a successful Home Assistant push. No push within
+  30 minutes: restore the backup and reboot. The result is notified either way.
+- **RUN**: download, hash check, run as root for at most 5 minutes, notify the last 3000 bytes of output.
+
+**Security model.** The SMS (allowed number + PIN) authorizes, the hash guarantees the content:
+whoever can change the file on the web server still cannot get a different file executed. Files in
+`/local` are public, so **never publish secrets** (`publish_update.sh` refuses `.conf` files).
+The modem's OpenSSL (1.0.0f, TLS 1.0 only) cannot verify the server certificate chain and continues
+anyway: integrity of executed code relies on the hash, not on TLS. Phone numbers can be spoofed by
+some SMS services, which is why the PIN is required too.
+
+## Home Assistant
+
+`homeassistant/r216z_package.yaml` defines trigger-based template sensors fed by the webhook
+(online, internet, last contact, operator, network type, band, cell, signal, RSRP/RSRQ/SNR/RSSI,
+public IP, monthly traffic, traffic since boot, uptime, internet errors, last reboot reason,
+connected clients with their open connections, battery with charging flag, SoC and radio
+temperatures) and automations for offline, reboot and messages from the modem
+(`<webhook id>_evt`). Home Assistant answers `200` to unknown webhooks too, so a push right after a
+Home Assistant restart can be lost silently.
+
+Useful additions built on top of it: a `utility_meter` aligned to the SIM plan period, a
+`derivative` of the traffic since boot to estimate the monthly consumption, alerts on thresholds.
+
+## Data usage
+
+Measured on the device behind Cloudflare: one push is ~6.1 KB, mostly TLS handshake and certificate
+chain. `ha_push.sh` reuses the TLS session ID when possible (`-no_ticket`, Cloudflare does not resume
+TLS 1.0 tickets); about 3 of 10 pushes resume, average ~5.2 KB.
+
+| `HA_PUSH_SEC` | Per month |
+|---|---|
+| 900 (15 min) | ~16 MB |
+| 300 (5 min) | ~45 MB |
+| 60 (1 min) | ~225 MB |
+
+Plus the internet check every 5 minutes (`icanhazip.com`, a few hundred bytes).
+
+## Changes to the reconnect script
+
+- **Daily reboot loop fixed**: without network time the device boots in 1980/2012, the reboot time
+  stayed 0 and the device rebooted ~5 minutes after every boot. The daily reboot now waits for a valid clock.
+- **Email/notification backoff** (5 min doubling up to 1 h) instead of retrying every 5 seconds,
+  plus a hard limit of 12 notifications per hour in `notify.sh`.
+- **Ping fallback**: when both HTTP checks fail but `PING_HOSTS` answer, it is not an internet error.
+- **SSH** is closed by default (`SSH_MODE=off`), or limited to the LAN.
+- **Dead LAN connections get a TCP reset**: after a mobile reconnect the NAT entries are gone and
+  the firmware silently drops (`DROP ... state INVALID`) the packets of the old connections, so
+  clients wait for their own long timeouts. A `REJECT --reject-with tcp-reset` rule makes them
+  reconnect at once.
+- **DNS cache reload** (`killall -HUP dnsmasq`) when the network returns.
+- Log in RAM (`/var/log/ppp_reconnect.log`, rotated), reboot reason kept across reboots.
+
+## Notes from running it
+
+- **LEDs off does not mean off**: the LEDs turn off after a while to save power. A long press of the
+  power button then turns the device off. Check the last contact in Home Assistant first.
+- **Battery**: a worn battery keeps the device off after a reboot or a power cut; a bad USB cable
+  can also prevent charging. On battery only, the device suspends (the log shows `Device resumed`).
+  Battery temperature is only read by `zte_topsw_temp_protect` via the charger chip (`/dev/mp2617`):
+  above the limit it throttles the CPU and after 30 minutes shuts down. SoC (`tsens*`) and radio
+  amplifier (`pa_therm*`) temperatures are in `/sys/class/thermal` and are pushed.
+- **Underground**: concrete and a metal door cost ~13–15 dB (RSRP -124 inside, -111 outside here).
+  The modem then falls back between LTE band 20, band 3 and WCDMA 900. Do not lock a band with a
+  signal this weak: without fallback the device would just stay offline.
+- **CGNAT**: the public IP seen by a check site changes at almost every request; it says nothing about
+  the connection of the clients.
+- **Starting the loop over adb**: background processes die with the `adb shell` session; use
+  `setsid sh -c 'sh /etc/ppp_reconnect.sh </dev/null >/dev/null 2>&1 &'`. And do not run
+  `pkill -f "sh /etc/ppp_reconnect.sh"` inside the same `adb shell '...'` string: it matches and
+  kills that shell too.
+- Useful tools present on the device: `openssl` (s_client, dgst), `hostapd_cli`, `iptables` with
+  `conntrack` and `REJECT`, `setsid`, `timeout`, `sha256sum`.
+
+---
+
+## Original README (cosote/R216-Z)
+
+(original title: R216-Z)
 Reconnect for Vodafone R216-Z (ZTE MF910)
 
 As I couldn't find any usefull information how to fix this Vodafone R216-Z bug, that network connection is not initiated automatically, I've created a small tool to push 2 scripts onto the device to fix that. Now, after reboot or resuming from sleep, internet connection is immediately established. 
@@ -14,14 +215,14 @@ Today, Oct. 26. 2026 I had a power loss and realized that the device didn't come
 Donations are welcome :)<br>
 [![Donate](https://www.paypalobjects.com/en_US/i/btn/btn_donate_SM.gif)](https://www.paypal.com/cgi-bin/webscr?cmd=_s-xclick&hosted_button_id=83VK6A6D3MCRS&source=url)
 
-## Installation
+### Installation
 Just USB connect the R216-Z to your Windows computer, connect to it's WLAN and launch R216-Z_patch.bat <a href="https://github.com/cosote/R216-Z/archive/refs/tags/R216-Z_patch_v0.2.zip"><img valign="bottom" src="https://img.shields.io/github/downloads/cosote/R216-Z/total"></a> to push the patch to the device.
 With R216-Z_patch.bat remove, you can un-install the patch again. Ensure you have setup **admin** as your administrative password of the R216-Z device (that is the default password).
 
 The script runs as a background process on the R216-Z device and checks every 5 Seconds if it was rebootet or resumed from sleep and initiates then CONNECT_NETWORK command if it is disconnected. Please reboot the R216-Z device after you've pushed it.
 It also checks every 2 Minutes for network connection and initiates a connect, if not connected. If internet becomes unavailable for 15 Minutes, the device reboots (or every 45 Minutes, when it never had internet access since boot).
 
-## Additional information and links
+### Additional information and links
 Drivers for R216-Z can be found here: [2015010810282162.zip](http://download.pcdcdn.com/download.php?file=f0ccf6b7e75ec4c92e651dfbef4e3951) but should not be required for the patch tool.
 You can also ssh into the device with 'root' and password 'zte9x15'.
 
