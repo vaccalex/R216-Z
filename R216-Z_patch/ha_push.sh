@@ -76,7 +76,7 @@ fi
 # LAN clients. Wi-Fi stations come from hostapd: /proc/net/arp is not reliable on this device
 # (forwarded traffic is accelerated and entries expire while the client is active). IP and name
 # from the DHCP leases; complete ARP entries add non Wi-Fi clients (e.g. USB).
-# awk: one statement per line, no "else" at line start (BusyBox 1.18).
+# awk (BusyBox 1.18): no "else" at line start, and never "variable (" (parsed as a function call).
 LEASES=
 for f in /usr/zte/zte_conf/config/dnsmasq.leases /var/lib/misc/dnsmasq.leases /tmp/dnsmasq.leases /var/dnsmasq.leases /etc_rw/dnsmasq.leases; do
   if [ -f "$f" ]; then LEASES=$f; break; fi
@@ -90,7 +90,7 @@ CLIENT_INFO=$( {
   $1 == "sta" { c[$2] = 1; next }
   $1 == "arp" { c[$2] = 1; aip[$2] = $3 }
   END {
-    for (m in c) { ip = "?"; if (lip[m] != "") ip = lip[m]; if (aip[m] != "") ip = aip[m]; nm = ""; if (lnm[m] != "" && lnm[m] != "*") nm = "=" lnm[m]; s = s (n++ ? ", " : "") ip " " m; h = h (h != "" ? ", " : "") ip nm }
+    for (m in c) { ip = "?"; if (lip[m] != "") ip = lip[m]; if (aip[m] != "") ip = aip[m]; nm = ""; if (lnm[m] != "" && lnm[m] != "*") nm = "=" lnm[m]; sep = ""; if (n > 0) sep = ", "; s = s sep ip " " m; h = h sep ip nm; n++ }
     print n + 0; print s; print h
   }')
 CLIENT_COUNT=$(echo "$CLIENT_INFO" | sed -n 1p)
