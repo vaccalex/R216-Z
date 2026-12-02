@@ -115,11 +115,13 @@ Written by the installer, sourced by all scripts. Main options (defaults in `ppp
 | `LAN_RST_INVALID` | `1` | Answer packets of dead LAN connections with a TCP reset (see below) |
 | `DNS_FLUSH_ON_RECONNECT` | `1` | Reload the dnsmasq cache when the mobile connection or internet returns |
 | `NOTIFY_IP_CHANGE` | `0` | Notify public IP changes (noisy behind CGNAT) |
+| `NOTIFY_VIA` | `ha` | `email` sends notifications by email even when Home Assistant is configured |
 | `WIFI_BOUNCE_CMD` | empty | Override for the `WIFI` SMS command |
 
 ## SMS commands
 
-Send `<PIN> <COMMAND>` from an allowed number. Replies and results arrive as notifications.
+Send `<PIN> <COMMAND>` from an allowed number. Replies and results arrive as notifications over
+data, not as SMS (see [Notifications](#notifications-replies-over-data-never-by-sms)).
 An SMS that does not start with the PIN is forwarded as a normal message.
 
 | Command | Needs internet | Effect |
@@ -131,6 +133,41 @@ An SMS that does not start with the PIN is forwarded as a normal message.
 | `UPDATE <sha256>` | yes | Install a published update, with automatic rollback |
 | `RUN <sha256>` | yes | Run a published one-off script, send back its output |
 | `ROLLBACK` | no | Restore the files saved by the last `UPDATE` and reboot |
+
+## Notifications: replies over data, never by SMS
+
+The modem receives SMS but never sends any. Every message it produces (reboot reasons, forwarded
+SMS, replies to `STATUS`, results of `UPDATE` and `RUN`, data alerts) travels over the mobile data
+connection to Home Assistant, which delivers it with any notifier: WhatsApp through a gateway
+integration, the Home Assistant mobile app, Telegram, email...
+
+Why not answer by SMS:
+
+- **cost**: outgoing SMS are often not included in data-only plans, while a notification is a few
+  KB of data the plan already has;
+- **length**: an SMS holds 160 characters; a `STATUS` reply with the last log lines or the output of
+  a `RUN` script is a few KB;
+- **one place**: the same notifier is used for alerts computed by Home Assistant itself (modem
+  offline, traffic over the threshold), so everything arrives in the same chat.
+
+How it flows:
+
+```
+ SMS "PIN STATUS" ──▶ modem: sms_email_forward.sh ──▶ notify.sh ──▶ ha_push.sh event
+                                                                        │ HTTPS POST
+                                                                        ▼
+       phone ◀── WhatsApp / app / ... ◀── automation ◀── Home Assistant webhook <id>_evt
+```
+
+- `notify.sh` sends through Home Assistant when `HA_WEBHOOK_ID` is set, otherwise by email
+  (`sendmail.conf`, the original feature); `NOTIFY_VIA=email` forces email.
+- The automation in `homeassistant/r216z_package.yaml` calls `notify.notify`: point it to your
+  notifier (e.g. a WhatsApp gateway's notify service) and the messages reach your phone.
+- Without internet, commands that need no reply (`REBOOT`, `CONNECT`, `WIFI`, `ROLLBACK`) are still
+  executed; `STATUS` and forwarded SMS stay on the device and are processed when data is back.
+- Safety nets against data waste: at most 12 notifications per hour (`notify.sh`); after a failed
+  delivery, status messages wait 5 minutes and then longer, up to 1 hour, and SMS forwarding
+  pauses for 15 minutes.
 
 ## Remote updates and one-off scripts
 
