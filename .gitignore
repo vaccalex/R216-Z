@@ -7,3 +7,6 @@ R216-Z_patch/*.conf
 R216-Z_patch/*.txt
 R216-Z_patch/*.zip
 R216-Z_patch/*.sed
+R216-Z_patch/homeassistant/*.local.yaml
+R216-Z_patch/cacert.pem
+R216-Z_patch/local.env

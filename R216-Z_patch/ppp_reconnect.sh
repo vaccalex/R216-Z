@@ -44,6 +44,14 @@ CONNECTED=0
 WAS_CONNECTED=0
 # SMS check
 SMS_CHECK_SEC=15
+# Email retry backoff: after a failed send wait MAIL_RETRY_MIN_SEC, doubling up to MAIL_RETRY_MAX_SEC
+# (the original code retried every loop = every 5 s, burning mobile data when SMTP fails)
+MAIL_RETRY_MIN_SEC=300
+MAIL_RETRY_MAX_SEC=3600
+MAIL_RETRY_SEC=0
+MAIL_NEXT_TRY=0
+MAIL_FAIL_FILE=/var/run/sendmail.failed
+MAIL_QUEUE_MAX=20
 
 NOW=$(date +%s)
 
@@ -68,19 +76,151 @@ DAILY_REBOOT_OFFSET=0 # Offset in Seconds for daily reboot, e.g. 3600 would rebo
 DAILY_REBOOT_AT=0 # EPOCH when to reboot
 LAUNCH_TIME=0 # Launch time of this script
 
+# Options below can be overridden in /etc/ppp_reconnect.conf
+# SSH access: off (firmware default, port 22 blocked), lan (only from LAN_SUBNET), all (original behaviour)
+SSH_MODE=off
+LAN_SUBNET=192.168.0.0/24
+# Fallback connectivity check, used when both HTTP checks fail
+PING_HOSTS="1.1.1.1 8.8.8.8"
+# Log file (RAM), rotated at LOG_MAX_BYTES
+LOG_FILE=/var/log/ppp_reconnect.log
+LOG_MAX_BYTES=65536
+# Email alert once per month when monthly traffic exceeds this many GB (0 = disabled)
+DATA_ALERT_GB=0
+DATA_ALERT_STATE=/etc/ppp_reconnect.dataalert
+# Reboot reason persisted across reboot, reported by email after restart
+LAST_REBOOT_FILE=/etc/ppp_reconnect.lastreboot
+# SMS commands ("<PIN> STATUS|REBOOT|CONNECT"), disabled when empty
+SMS_CMD_PIN=
+SMS_CMD_NUMBERS=
+# LAN clients: answer packets of dead connections (forgotten after a mobile reconnect) with a TCP
+# reset instead of dropping them, so devices (the wallbox) reconnect at once instead of waiting
+# for their own long timeouts. 0 = firmware behaviour
+LAN_RST_INVALID=1
+# Reload the DNS cache (dnsmasq) when internet comes back: no failed lookups cached during the outage
+DNS_FLUSH_ON_RECONNECT=1
+# Home Assistant webhook push (see ha_push.sh), disabled when HA_WEBHOOK_ID is empty
+HA_HOST=
+HA_WEBHOOK_ID=
+HA_PUSH_SEC=900
+LAST_HA_PUSH=0
+HA_PID=
+LAST_REBOOT_REASON=
+
+ts() {
+  date '+%Y-%m-%d %H:%M:%S'
+}
+
+log() {
+  echo "$1"
+  if [[ -n "$LOG_FILE" ]]; then
+    echo "$1" >> "$LOG_FILE"
+    if [[ $(wc -c < "$LOG_FILE") -gt $LOG_MAX_BYTES ]]; then
+      mv -f "$LOG_FILE" "$LOG_FILE.1"
+    fi
+  fi
+}
+
+goform_get() {
+  echo -ne "GET /goform/goform_get_cmd_process?$1 HTTP/1.0\n$H_HOST\n$H_REFERER\n$H_CONTENTTYPE\n\n" | nc $HOST 80 | grep -o "{.*}"
+}
+
+json_val() {
+  echo "$1" | sed -n "s/.*\"$2\":\"\([^\"]*\)\".*/\1/p"
+}
+
+# Bytes (as string, may exceed 32 bit) to whole GB (10^9)
+bytes_to_gb() {
+  if [[ ${#1} -gt 9 ]]; then echo "${1%?????????}"; else echo 0; fi
+}
+
+do_reboot() {
+  log "$(ts): Rebooting system: $1"
+  echo "$(ts): $1" > "$LAST_REBOOT_FILE"
+  sync
+  reboot
+  exit
+}
+
+check_data_alert() {
+  [[ $DATA_ALERT_GB -gt 0 ]] || return
+  local month res rx tx total
+  month=$(date '+%Y-%m')
+  if [[ -f "$DATA_ALERT_STATE" ]] && [[ "$(cat "$DATA_ALERT_STATE")" = "$month" ]]; then return; fi
+  res=$(goform_get "cmd=monthly_rx_bytes,monthly_tx_bytes&multi_data=1")
+  rx=$(json_val "$res" monthly_rx_bytes)
+  tx=$(json_val "$res" monthly_tx_bytes)
+  [[ -n "$rx" ]] && [[ -n "$tx" ]] || return
+  total=$(( $(bytes_to_gb "$rx") + $(bytes_to_gb "$tx") ))
+  if [[ $total -ge $DATA_ALERT_GB ]]; then
+    msg="$(ts): Monthly traffic ${total} GB reached alert threshold ${DATA_ALERT_GB} GB"
+    log "$msg"
+    queue_send_update "$msg"
+    echo "$month" > "$DATA_ALERT_STATE"
+  fi
+}
+
+mail_failed() {
+  if [[ $MAIL_RETRY_SEC -eq 0 ]]; then MAIL_RETRY_SEC=$MAIL_RETRY_MIN_SEC; else MAIL_RETRY_SEC=$(($MAIL_RETRY_SEC * 2)); fi
+  [[ $MAIL_RETRY_SEC -gt $MAIL_RETRY_MAX_SEC ]] && MAIL_RETRY_SEC=$MAIL_RETRY_MAX_SEC
+  MAIL_NEXT_TRY=$(($(date +%s) + $MAIL_RETRY_SEC))
+  # shared with sms_email_forward.sh: no SMS forwarding until this time
+  echo "$MAIL_NEXT_TRY" > "$MAIL_FAIL_FILE"
+  log "$(ts): Sending email failed, next try in $MAIL_RETRY_SEC s"
+}
+
+mail_ok() {
+  MAIL_RETRY_SEC=0
+  MAIL_NEXT_TRY=0
+  rm -f "$MAIL_FAIL_FILE"
+}
+
+ping_ok() {
+  local h
+  for h in $PING_HOSTS; do
+    if ping -c 1 -W 5 "$h" >/dev/null 2>&1; then return 0; fi
+  done
+  return 1
+}
+
 queue_send_update() {
   SEND_UPDATES="$SEND_UPDATES|$1"
+  # keep only the last MAIL_QUEUE_MAX messages
+  if [[ $(echo "$SEND_UPDATES" | tr -cd '|' | wc -c) -gt $MAIL_QUEUE_MAX ]]; then
+    SEND_UPDATES="|$(echo "$SEND_UPDATES" | tr '|' '\n' | grep -v '^$' | tail -n $MAIL_QUEUE_MAX | tr '\n' '|')"
+  fi
+}
+
+notify_configured() {
+  [[ -f /etc/notify.sh ]] && ( [[ -n "$HA_WEBHOOK_ID" ]] || [[ -f /etc/sendmail.conf ]] )
 }
 
 send_update() {
-  if [[ -f /etc/sendmail.sh ]] && [[ -f /etc/sendmail.conf ]]; then
-    if [[ $HAS_INTERNET -eq 1 ]]; then
-      sh /etc/sendmail.sh "$1" "$2"
-      return $?
-    else
-      return 1
+  # no channel configured: drop the messages (return 0)
+  notify_configured || return 0
+  [[ $HAS_INTERNET -eq 1 ]] || return 1
+  sh /etc/notify.sh "$1" "$2"
+}
+
+lan_rst_rule() {
+  local m
+  # the rule may already exist (script restarted): remove it first, with either match module
+  for m in "-m conntrack --ctstate INVALID" "-m state --state INVALID"; do
+    iptables -D FORWARD -p tcp $m -j REJECT --reject-with tcp-reset 2>/dev/null
+  done
+  [[ "$LAN_RST_INVALID" = "1" ]] || return
+  for m in "-m conntrack --ctstate INVALID" "-m state --state INVALID"; do
+    if iptables -I FORWARD -p tcp $m -j REJECT --reject-with tcp-reset 2>/dev/null; then
+      log "$(ts): TCP reset for dead LAN connections enabled ($m)"
+      return
     fi
-  fi
+  done
+  log "$(ts): TCP reset for dead LAN connections NOT available (iptables match/REJECT missing)"
+}
+
+dns_flush() {
+  [[ "$DNS_FLUSH_ON_RECONNECT" = "1" ]] || return
+  if killall -HUP dnsmasq 2>/dev/null; then log "$(ts): DNS cache reloaded ($1)"; fi
 }
 
 check_network_status() {
@@ -95,18 +235,28 @@ check_network_status() {
   #fi
 }
 
-msg="$(date +%s): Running $0"
-echo $msg
-queue_send_update "$msg"
-
 if [[ -f /etc/ppp_reconnect.conf ]]; then
   # load additional options like daily reboot or reboot if ping fails on clients
   source /etc/ppp_reconnect.conf
-  if [[ $DAILY_REBOOT -eq 1 ]]; then
-    msg="$(printf "Daily reboot after %02d:%02d is enabled\n" $(($DAILY_REBOOT_OFFSET / 3600)) $((($DAILY_REBOOT_OFFSET % 3600) / 60)))"
-    echo $msg
-    queue_send_update "$msg"
-  fi
+fi
+[[ -n "$LOG_FILE" ]] && mkdir -p "$(dirname "$LOG_FILE")"
+
+msg="$(ts): Running $0"
+log "$msg"
+queue_send_update "$msg"
+
+if [[ -f "$LAST_REBOOT_FILE" ]]; then
+  LAST_REBOOT_REASON="$(head -n 1 "$LAST_REBOOT_FILE")"
+  msg="Previous reboot: $LAST_REBOOT_REASON"
+  log "$msg"
+  queue_send_update "$msg"
+  rm -f "$LAST_REBOOT_FILE"
+fi
+
+if [[ $DAILY_REBOOT -eq 1 ]]; then
+  msg="$(printf "Daily reboot after %02d:%02d is enabled\n" $(($DAILY_REBOOT_OFFSET / 3600)) $((($DAILY_REBOOT_OFFSET % 3600) / 60)))"
+  log "$msg"
+  queue_send_update "$msg"
 fi
 
 while [ 1 ]
@@ -125,8 +275,8 @@ do
   if [[ $(($NOW - $LAST_CYCLE)) -gt $RESUME_CHECK_SEC ]] || [[ $(($NOW - $LAST_CONNECT_CHECK)) -gt $CONNECT_CHECK_SEC ]]; then
     if [[ $(($NOW - $LAST_CYCLE)) -gt $RESUME_CHECK_SEC ]] && [[ $LAST_CYCLE -gt 0 ]]; then
       # device was resumed, adjust some variables for early notifications
-      msg="$(date +%s): Device resumed"
-      echo $msg
+      msg="$(ts): Device resumed"
+      log "$msg"
       queue_send_update "$msg"
       CONNECTED=0
       LAST_INTERNET_CHECK=$NOW
@@ -140,21 +290,22 @@ do
       # Connect network
       BODY="goformId=CONNECT_NETWORK"
       RESULT=$(echo -ne "POST /goform/goform_set_cmd_process HTTP/1.0\n$H_HOST\n$H_REFERER\n$H_CONTENTTYPE\nContent-Length: ${#BODY}\n\n${BODY}" | nc $HOST 80 | grep -o "{.*}")
-      msg="$(date +%s): PPP status is $PPP_STATUS, reconnecting..."
-      echo $msg
+      msg="$(ts): PPP status is $PPP_STATUS, reconnecting..."
+      log "$msg"
       queue_send_update "$msg"
       sleep 5
       # So, Re-check network status
       PPP_STATUS=$(check_network_status)
       if [[ "$PPP_STATUS" == "connected" ]]; then
         CONNECTED=1
+        dns_flush "mobile connection restored"
       else
         CONNECTED=0
         # check again on next cycle
         NOT_CONNECTED_ADJUST_TIME=$(($CONNECT_CHECK_SEC - 1))
       fi
-      msg="$(date +%s): PPP status is $PPP_STATUS"
-      echo $msg
+      msg="$(ts): PPP status is $PPP_STATUS"
+      log "$msg"
       queue_send_update "$msg"
     else
       CONNECTED=1
@@ -166,56 +317,93 @@ do
   NOW=$(date +%s)
   if [[ $CONNECTED -gt $WAS_CONNECTED ]] || ([[ $(($NOW - $LAST_INTERNET_CHECK)) -gt $INTERNET_CHECK_SEC ]] && [[ $HAD_ONCE_INTERNET -ne 0 ]]) || ([[ $(($NOW - $LAST_INTERNET_CHECK)) -gt $INTERNET_LONG_CHECK_SEC ]] && [[ $HAD_ONCE_INTERNET -eq 0 ]]); then
     WAS_CONNECTED=$CONNECTED
+    PREV_INTERNET_ERROR=$INTERNET_ERROR
     HAS_INTERNET=0
     if [[ $HAD_ONCE_INTERNET -lt 0 ]]; then HAD_ONCE_INTERNET=0; fi
     MY_IP=$(wget -q -T 5 -O - $MYIP_SITE 2>/dev/null)
     LAST_INTERNET_CHECK=1
     if [[ ${#MY_IP} -eq 0 ]]; then
-      msg="$(date +%s): My ip address not available using $MYIP_SITE"
-      echo $msg
+      msg="$(ts): My ip address not available using $MYIP_SITE"
+      log "$msg"
       queue_send_update "$msg"
       # no IP received, check google.com
       TEST_INTERNET=$(wget -q -T 5 -O - $ALT_SITE 2>/dev/null)
-      if [[ ${#TEST_INTERNET} -eq 0 ]]; then
+      if [[ ${#TEST_INTERNET} -eq 0 ]] && ping_ok; then
+        # HTTP checks failed but IP connectivity works (e.g. check site down): don't count as error
+        log "$(ts): HTTP checks failed, but ping to one of '$PING_HOSTS' succeeded"
+        INTERNET_ERROR=0
+        HAD_ONCE_INTERNET=1
+        HAS_INTERNET=1
+      elif [[ ${#TEST_INTERNET} -eq 0 ]]; then
         INTERNET_ERROR=$((INTERNET_ERROR + 1))
-        echo "$(date +%s): Internet connection error count: $INTERNET_ERROR"
+        log "$(ts): Internet connection error count: $INTERNET_ERROR"
       else
-        echo "$(date +%s): Internet verified using $ALT_SITE"
+        log "$(ts): Internet verified using $ALT_SITE"
         MY_IP=$(wget -q -T 5 -O - $MYIP_SITE 2>/dev/null)
         INTERNET_ERROR=0
         HAD_ONCE_INTERNET=1
         HAS_INTERNET=1
       fi
     fi
+    if [[ $HAS_INTERNET -eq 1 ]] && [[ ${PREV_INTERNET_ERROR:-0} -gt 0 ]]; then
+      dns_flush "internet restored after $PREV_INTERNET_ERROR failed checks"
+    fi
     if [[ ${#MY_IP} -gt 0 ]]; then
-      echo "$(date +%s): My ip address: $MY_IP"
+      log "$(ts): My ip address: $MY_IP"
       INTERNET_ERROR=0
       HAD_ONCE_INTERNET=1
       HAS_INTERNET=1
+      # IP change is only logged: behind the operator's CGNAT the exit IP changes all the time
+      # (set NOTIFY_IP_CHANGE=1 in /etc/ppp_reconnect.conf to get a notification anyway)
       if ! [[ "$LAST_IP_ADDRESS" = "$MY_IP" ]]; then
-        queue_send_update "$(date +%s): New IP address assigned: $MY_IP"
+        log "$(ts): New IP address assigned: $MY_IP"
+        [[ "${NOTIFY_IP_CHANGE:-0}" = "1" ]] && queue_send_update "$(ts): New IP address assigned: $MY_IP"
       fi
       LAST_IP_ADDRESS=$MY_IP
     fi
-    if [[ $INTERNET_ERROR -ge $INTERNET_ERROR_REBOOT_AT ]] || ([[ $DAILY_REBOOT -eq 1 ]] && [[ $NOW -ge $DAILY_REBOOT_AT ]]); then
-      # reboot system
-      INTERNET_ERROR=0
-      HAS_INTERNET=0
-      msg="$(date +%s): Rebooting system..."
-      echo $msg
-      reboot
-      exit
+    if [[ $HAS_INTERNET -eq 1 ]]; then
+      check_data_alert
+    fi
+    if [[ $INTERNET_ERROR -ge $INTERNET_ERROR_REBOOT_AT ]]; then
+      do_reboot "no internet ($INTERNET_ERROR failed checks)"
+    elif [[ $DAILY_REBOOT -eq 1 ]] && [[ $LAUNCH_TIME -gt 0 ]] && [[ $NOW -ge $DAILY_REBOOT_AT ]]; then
+      # LAUNCH_TIME > 0: only once the clock is valid. Without network time the device boots at
+      # 1980-01-06 and DAILY_REBOOT_AT stays 0, which (upstream bug) rebooted ~5 min after every boot
+      do_reboot "daily reboot"
     fi
   fi
-  
+
   NOW=$(date +%s)
-  if [[ $HAS_INTERNET -eq 1 ]] && [[ $(($NOW - $LAST_SMS_CHECK)) -gt $SMS_CHECK_SEC ]] && [[ -f /etc/sms_email_forward.sh ]] && [[ -f /etc/sendmail.conf ]]; then
-    sh /etc/sms_email_forward.sh
+  # Without internet (or notifications paused) only SMS commands are processed (e.g. REBOOT), forwarding waits
+  if [[ $(($NOW - $LAST_SMS_CHECK)) -gt $SMS_CHECK_SEC ]] && [[ -f /etc/sms_email_forward.sh ]]; then
+    MAIL_OK=0
+    if [[ $HAS_INTERNET -eq 1 ]] && notify_configured && ! [[ -f "$MAIL_FAIL_FILE" && $NOW -lt $(cat "$MAIL_FAIL_FILE" 2>/dev/null || echo 0) ]]; then MAIL_OK=1; fi
+    if [[ $MAIL_OK -eq 1 ]] || [[ -n "$SMS_CMD_PIN" ]]; then
+      sh /etc/sms_email_forward.sh $MAIL_OK
+    fi
     LAST_SMS_CHECK=1
   fi
 
-  # check sending updates
-  updates="$SEND_UPDATES"
+  # push status to Home Assistant, in background so a hanging TLS connection never blocks this loop
+  NOW=$(date +%s)
+  if [[ -n "$HA_WEBHOOK_ID" ]] && [[ $CONNECTED -eq 1 ]] && [[ $(($NOW - $LAST_HA_PUSH)) -ge $HA_PUSH_SEC ]] && [[ -f /etc/ha_push.sh ]]; then
+    if [[ -n "$HA_PID" ]] && kill -0 "$HA_PID" 2>/dev/null; then
+      log "$(ts): Previous Home Assistant push still running, killing it"
+      kill "$HA_PID" 2>/dev/null
+    fi
+    HAS_INTERNET=$HAS_INTERNET INTERNET_ERROR=$INTERNET_ERROR MY_IP=$LAST_IP_ADDRESS LAST_REBOOT_REASON="$LAST_REBOOT_REASON" \
+      sh /etc/ha_push.sh >/dev/null 2>&1 &
+    HA_PID=$!
+    LAST_HA_PUSH=$NOW
+  fi
+
+  # check sending updates (with backoff after failures)
+  NOW=$(date +%s)
+  if [[ $NOW -lt $MAIL_NEXT_TRY ]]; then
+    updates=
+  else
+    updates="$SEND_UPDATES"
+  fi
   SEND_UPDATES=
   OIFS="$IFS"
   IFS='|'
@@ -235,21 +423,48 @@ do
   if [[ $I -gt 0 ]]; then
     if [[ $I -eq 1 ]]; then
       if ! send_update "$BODY" "$BODY"; then
-        SEND_UPDATES="$updates"
+        SEND_UPDATES="$updates$SEND_UPDATES"
+        mail_failed
+      else
+        mail_ok
       fi
     else
       if ! send_update "$LAST_MSG" "$BODY"; then
-        SEND_UPDATES="$updates"
+        SEND_UPDATES="$updates$SEND_UPDATES"
+        mail_failed
+      else
+        mail_ok
       fi
     fi
   fi
-  IFS="$OFS"
+  IFS="$OIFS"
 
   if [[ $IPTABLES -lt 3 ]]; then
     IPTABLES=$(($IPTABLES + 1))
     if [[ $IPTABLES -ge 3 ]]; then
-      iptables -D INPUT -p tcp --dport 22 -j DROP 2>/dev/null
-      iptables -D INPUT -p udp --dport 22 -j DROP 2>/dev/null
+      case "$SSH_MODE" in
+        all)
+          # original behaviour: remove firmware DROP rules, SSH reachable from any interface
+          iptables -D INPUT -p tcp --dport 22 -j DROP 2>/dev/null
+          iptables -D INPUT -p udp --dport 22 -j DROP 2>/dev/null
+          log "$(ts): SSH enabled on all interfaces"
+          ;;
+        lan)
+          # DROP everything on port 22, then insert ACCEPT for LAN above it
+          iptables -D INPUT -p tcp --dport 22 -j DROP 2>/dev/null
+          iptables -I INPUT -p tcp --dport 22 -j DROP
+          iptables -D INPUT -p tcp --dport 22 -s "$LAN_SUBNET" -j ACCEPT 2>/dev/null
+          iptables -I INPUT -p tcp --dport 22 -s "$LAN_SUBNET" -j ACCEPT
+          log "$(ts): SSH enabled for $LAN_SUBNET only"
+          ;;
+        *)
+          # make sure port 22 is blocked, even if the firmware didn't add a DROP rule
+          iptables -D INPUT -p tcp --dport 22 -j DROP 2>/dev/null
+          iptables -I INPUT -p tcp --dport 22 -j DROP
+          log "$(ts): SSH disabled (SSH_MODE=$SSH_MODE)"
+          ;;
+      esac
+      lan_rst_rule
     fi
   fi
   

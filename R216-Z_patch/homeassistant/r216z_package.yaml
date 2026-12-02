@@ -1,0 +1,121 @@
+# Home Assistant package for the Vodafone R216-Z patch (ha_push.sh).
+# Copy into /config/packages/ and enable packages in configuration.yaml:
+#   homeassistant:
+#     packages: !include_dir_named packages
+# __WEBHOOK_ID__ is replaced by the installer with the generated secret webhook id.
+
+template:
+  - triggers:
+      - trigger: webhook
+        webhook_id: "__WEBHOOK_ID__"
+        allowed_methods: [POST]
+        local_only: false
+    binary_sensor:
+      - name: "R216-Z Online"
+        unique_id: r216z_online
+        device_class: connectivity
+        state: "true"
+        # no push for 15 minutes -> offline
+        auto_off:
+          minutes: 15
+      - name: "R216-Z Internet"
+        unique_id: r216z_internet
+        device_class: connectivity
+        state: "{{ trigger.json.get('has_internet') == '1' }}"
+    sensor:
+      - name: "R216-Z Ultimo contatto"
+        unique_id: r216z_last_seen
+        device_class: timestamp
+        state: "{{ now().isoformat() }}"
+      - name: "R216-Z Operatore"
+        unique_id: r216z_provider
+        state: "{{ trigger.json.get('network_provider') or none }}"
+      - name: "R216-Z Tipo rete"
+        unique_id: r216z_network_type
+        state: "{{ trigger.json.get('network_type') or none }}"
+      - name: "R216-Z Stato connessione"
+        unique_id: r216z_ppp_status
+        state: "{{ trigger.json.get('ppp_status') or none }}"
+      - name: "R216-Z Segnale"
+        unique_id: r216z_signalbar
+        unit_of_measurement: "barre"
+        state_class: measurement
+        state: "{{ trigger.json.get('signalbar') | int(none) }}"
+      - name: "R216-Z RSRP"
+        unique_id: r216z_rsrp
+        device_class: signal_strength
+        unit_of_measurement: "dBm"
+        state_class: measurement
+        state: "{{ trigger.json.get('lte_rsrp') | float(none) }}"
+      - name: "R216-Z RSRQ"
+        unique_id: r216z_rsrq
+        unit_of_measurement: "dB"
+        state_class: measurement
+        state: "{{ trigger.json.get('lte_rsrq') | float(none) }}"
+      - name: "R216-Z SNR"
+        unique_id: r216z_snr
+        unit_of_measurement: "dB"
+        state_class: measurement
+        state: "{{ trigger.json.get('lte_snr') | float(none) }}"
+      - name: "R216-Z RSSI"
+        unique_id: r216z_rssi
+        device_class: signal_strength
+        unit_of_measurement: "dBm"
+        state_class: measurement
+        state: "{{ trigger.json.get('rssi') | float(none) }}"
+      - name: "R216-Z IP pubblico"
+        unique_id: r216z_public_ip
+        state: "{{ trigger.json.get('public_ip') or trigger.json.get('wan_ipaddr') or none }}"
+      - name: "R216-Z Traffico mese download"
+        unique_id: r216z_month_rx
+        device_class: data_size
+        unit_of_measurement: "GB"
+        state_class: total_increasing
+        state: "{{ ((trigger.json.get('monthly_rx_bytes') | float(none)) / 1e9) | round(2) if trigger.json.get('monthly_rx_bytes') else none }}"
+      - name: "R216-Z Traffico mese upload"
+        unique_id: r216z_month_tx
+        device_class: data_size
+        unit_of_measurement: "GB"
+        state_class: total_increasing
+        state: "{{ ((trigger.json.get('monthly_tx_bytes') | float(none)) / 1e9) | round(2) if trigger.json.get('monthly_tx_bytes') else none }}"
+      - name: "R216-Z Uptime"
+        unique_id: r216z_uptime
+        device_class: duration
+        unit_of_measurement: "s"
+        state: "{{ trigger.json.get('uptime') | int(none) }}"
+      - name: "R216-Z Errori internet"
+        unique_id: r216z_internet_errors
+        state_class: measurement
+        state: "{{ trigger.json.get('internet_errors') | int(none) }}"
+      - name: "R216-Z Ultimo reboot"
+        unique_id: r216z_last_reboot
+        state: "{{ (trigger.json.get('last_reboot') or 'n/d')[:255] }}"
+
+automation:
+  - id: r216z_offline_alert
+    alias: "R216-Z offline"
+    triggers:
+      - trigger: state
+        entity_id: binary_sensor.r216_z_online
+        from: "on"
+        to: "off"
+    actions:
+      # change notify.notify to your notifier, e.g. notify.mobile_app_<phone>
+      - action: notify.notify
+        data:
+          title: "R216-Z offline"
+          message: "Nessun dato dal modem da 15 minuti (ultimo contatto: {{ states('sensor.r216_z_ultimo_contatto') }})."
+
+  - id: r216z_reboot_alert
+    alias: "R216-Z riavviato"
+    triggers:
+      - trigger: state
+        entity_id: sensor.r216_z_ultimo_reboot
+    conditions:
+      - condition: template
+        value_template: "{{ trigger.from_state is not none and trigger.from_state.state not in ['unknown', 'unavailable'] and trigger.to_state.state != 'n/d' }}"
+    actions:
+      - action: notify.notify
+        data:
+          title: "R216-Z riavviato"
+          message: "{{ trigger.to_state.state }}"
