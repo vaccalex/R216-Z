@@ -114,6 +114,7 @@ Written by the installer, sourced by all scripts. Main options (defaults in `ppp
 | `HA_PUSH_SEC` | `900` | Push interval in seconds |
 | `LAN_RST_INVALID` | `1` | Answer packets of dead LAN connections with a TCP reset (see below) |
 | `DNS_FLUSH_ON_RECONNECT` | `1` | Reload the dnsmasq cache when the mobile connection or internet returns |
+| `LAN_DNS_SERVER` | `1.1.1.1` | DNS server for LAN clients: their queries to the modem are redirected here (empty = firmware DNS, see below) |
 | `NOTIFY_IP_CHANGE` | `0` | Notify public IP changes (noisy behind CGNAT) |
 | `NOTIFY_VIA` | `ha` | `email` sends notifications by email even when Home Assistant is configured |
 | `WIFI_BOUNCE_CMD` | empty | Override for the `WIFI` SMS command |
@@ -267,10 +268,21 @@ Plus the internet check every 5 minutes (`icanhazip.com`, a few hundred bytes).
   clients wait for their own long timeouts. A `REJECT --reject-with tcp-reset` rule makes them
   reconnect at once.
 - **DNS cache reload** (`killall -HUP dnsmasq`) when the network returns.
+- **DNS of LAN clients sent to a public resolver** (`LAN_DNS_SERVER`), see the wallbox case below.
 - Log in RAM (`/var/log/ppp_reconnect.log`, rotated), reboot reason kept across reboots.
 
 ## Notes from running it
 
+- **The firmware fakes "no such name" DNS answers**, and that kept the wallbox offline for hours.
+  The wallbox (a Tuya/Smart Life white-label charger) connects to `m3eu.lifeaiot.com` (MQTT, 8883)
+  and `a3eu.lifeaiot.com` (HTTPS). The operator's DNS answered "no such name" for them, and the
+  modem firmware (most likely its `http_redirect` module) rewrote that answer, for LAN clients only,
+  into fake private addresses (`192.168.50.2`, `192.168.50.1`). The wallbox then retried those
+  unreachable addresses with growing waits instead of failing over. Asked through Cloudflare from the
+  modem, the same names resolved to the real servers and the wallbox was back within seconds.
+  How it was found: `RUN` scripts capturing the client's connections (`SYN_SENT` to `192.168.50.x`)
+  and its DNS traffic with the `tcpdump` present on the device. Lesson: when a device on the modem
+  stays offline, look at what its DNS answers are, not only at the signal.
 - **LEDs off does not mean off**: the LEDs turn off after a while to save power. A long press of the
   power button then turns the device off. Check the last contact in Home Assistant first.
 - **Battery**: a worn battery keeps the device off after a reboot or a power cut; a bad USB cable

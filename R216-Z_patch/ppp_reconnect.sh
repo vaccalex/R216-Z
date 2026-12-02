@@ -99,6 +99,11 @@ SMS_CMD_NUMBERS=
 LAN_RST_INVALID=1
 # Reload the DNS cache (dnsmasq) when internet comes back: no failed lookups cached during the outage
 DNS_FLUSH_ON_RECONNECT=1
+# DNS server for LAN clients: their queries to the modem are redirected here (empty = firmware DNS).
+# The firmware turns "no such name" answers into fake private addresses (192.168.50.x), and the
+# operator DNS answered "no such name" for a geo-routed IoT cloud host (m3eu.lifeaiot.com): the
+# wallbox then kept connecting to 192.168.50.2 for hours instead of falling back.
+LAN_DNS_SERVER=1.1.1.1
 # Home Assistant webhook push (see ha_push.sh), disabled when HA_WEBHOOK_ID is empty
 HA_HOST=
 HA_WEBHOOK_ID=
@@ -216,6 +221,21 @@ lan_rst_rule() {
     fi
   done
   log "$(ts): TCP reset for dead LAN connections NOT available (iptables match/REJECT missing)"
+}
+
+lan_dns_rule() {
+  local p r
+  # remove any DNS redirect from a previous run (or manual tests), whatever its target
+  iptables -t nat -S PREROUTING 2>/dev/null | grep -E -- '--dport 53 .*-j DNAT' | sed 's/^-A /-D /' | while read -r r; do
+    iptables -t nat $r 2>/dev/null
+  done
+  [[ -n "$LAN_DNS_SERVER" ]] || return
+  # only packets coming from the LAN: the modem's own queries (dnsmasq, checks) are not affected
+  for p in udp tcp; do
+    iptables -t nat -I PREROUTING -s "$LAN_SUBNET" -d 192.168.0.1 -p $p --dport 53 -j DNAT --to-destination "$LAN_DNS_SERVER:53" || {
+      log "$(ts): DNS redirect for LAN clients NOT available"; return; }
+  done
+  log "$(ts): DNS of LAN clients redirected to $LAN_DNS_SERVER"
 }
 
 dns_flush() {
@@ -465,6 +485,7 @@ do
           ;;
       esac
       lan_rst_rule
+      lan_dns_rule
     fi
   fi
   
