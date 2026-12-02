@@ -86,16 +86,12 @@ EXTRA="$EXTRA,\"clients\":\"$(clean "$CLIENT_COUNT")\",\"client_list\":\"$(clean
 LAN_PREFIX=${LAN_PREFIX:-192.168.0.}
 for f in /proc/net/nf_conntrack /proc/net/ip_conntrack; do
   [ -r "$f" ] || continue
+  # one statement per line with ";" before "else": the BusyBox 1.18 awk of the device rejects
+  # "else" at the start of a line (syntax error, silently empty output)
   CONNS=$(awk -v lan="$LAN_PREFIX" -v gw="${LAN_PREFIX}1" '{
-      p = ""; st = ""; src = ""; dp = ""; u = 0
-      for (i = 1; i <= NF; i++) {
-        if (p == "" && ($i == "tcp" || $i == "udp" || $i == "icmp")) p = $i
-        else if (st == "" && $i ~ /^[A-Z_]+$/) st = $i
-        else if (src == "" && $i ~ /^src=/) src = substr($i, 5)
-        else if (dp == "" && $i ~ /^dport=/) dp = substr($i, 7)
-        else if ($i == "[UNREPLIED]") u = 1
-      }
-      if (index(src, lan) == 1 && src != gw) c[p "/" dp (st != "" ? " " st : "") (u ? " UNREPLIED" : "")]++
+      p = ""; st = ""; src = ""; dp = ""; u = 0;
+      for (i = 1; i <= NF; i++) { if (p == "" && ($i == "tcp" || $i == "udp" || $i == "icmp")) p = $i; else if (st == "" && $i ~ /^[A-Z_]+$/) st = $i; else if (src == "" && $i ~ /^src=/) src = substr($i, 5); else if (dp == "" && $i ~ /^dport=/) dp = substr($i, 7); else if ($i == "[UNREPLIED]") u = 1 }
+      if (index(src, lan) == 1 && src != gw) { k = p "/" dp; if (st != "") k = k " " st; if (u) k = k " UNREPLIED"; c[k]++ }
     } END { for (k in c) printf "%s%s=%d", (n++ ? ", " : ""), k, c[k] }' "$f" 2>/dev/null)
   break
 done
