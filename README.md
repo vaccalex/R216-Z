@@ -174,8 +174,7 @@ Useful additions built on top of it: a `utility_meter` aligned to the SIM plan p
 
 ### Screenshots
 
-Anonymized (phone number, IP and MAC addresses, device names, cell identifiers and host name replaced
-in the page before capture); the Home Assistant UI is in Italian.
+From the Home Assistant instance this runs on (Italian UI), with personal data masked.
 
 <table>
 <tr>
