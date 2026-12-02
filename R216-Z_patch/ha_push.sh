@@ -73,12 +73,29 @@ if [ -n "$WAN_IF" ]; then
   set -- $(sed -n "s/^ *$WAN_IF://p" /proc/net/dev)
   EXTRA="$EXTRA,\"wan_if\":\"$WAN_IF\",\"wan_rx_bytes\":\"$1\",\"wan_tx_bytes\":\"$9\""
 fi
-# LAN clients: complete ARP entries not on the WAN interface, as "ip mac" list + DHCP hostnames
-CLIENTS=$(awk -v w="$WAN_IF" 'NR > 1 && $3 == "0x2" && $6 != w { printf "%s%s %s", (n++ ? ", " : ""), $1, $4 }' /proc/net/arp 2>/dev/null)
-CLIENT_COUNT=$(awk -v w="$WAN_IF" 'NR > 1 && $3 == "0x2" && $6 != w { n++ } END { print n + 0 }' /proc/net/arp 2>/dev/null)
-for f in /var/lib/misc/dnsmasq.leases /tmp/dnsmasq.leases /var/dnsmasq.leases /etc_rw/dnsmasq.leases; do
-  if [ -f "$f" ]; then HOSTS=$(awk '{ printf "%s%s=%s", (n++ ? ", " : ""), $3, $4 }' "$f"); break; fi
+# LAN clients. Wi-Fi stations come from hostapd: /proc/net/arp is not reliable on this device
+# (forwarded traffic is accelerated and entries expire while the client is active). IP and name
+# from the DHCP leases; complete ARP entries add non Wi-Fi clients (e.g. USB).
+# awk: one statement per line, no "else" at line start (BusyBox 1.18).
+LEASES=
+for f in /usr/zte/zte_conf/config/dnsmasq.leases /var/lib/misc/dnsmasq.leases /tmp/dnsmasq.leases /var/dnsmasq.leases /etc_rw/dnsmasq.leases; do
+  if [ -f "$f" ]; then LEASES=$f; break; fi
 done
+CLIENT_INFO=$( {
+  hostapd_cli -i "${WIFI_IF:-wlan0}" all_sta 2>/dev/null | grep -iE '^([0-9a-f]{2}:){5}[0-9a-f]{2}$' | tr 'A-F' 'a-f' | sed 's/^/sta /'
+  [ -n "$LEASES" ] && awk '{ print "lease", tolower($2), $3, $4 }' "$LEASES"
+  awk -v w="$WAN_IF" 'NR > 1 && $3 == "0x2" && $6 != w { print "arp", tolower($4), $1 }' /proc/net/arp
+} 2>/dev/null | awk '
+  $1 == "lease" { lip[$2] = $3; lnm[$2] = $4; next }
+  $1 == "sta" { c[$2] = 1; next }
+  $1 == "arp" { c[$2] = 1; aip[$2] = $3 }
+  END {
+    for (m in c) { ip = "?"; if (lip[m] != "") ip = lip[m]; if (aip[m] != "") ip = aip[m]; nm = ""; if (lnm[m] != "" && lnm[m] != "*") nm = "=" lnm[m]; s = s (n++ ? ", " : "") ip " " m; h = h (h != "" ? ", " : "") ip nm }
+    print n + 0; print s; print h
+  }')
+CLIENT_COUNT=$(echo "$CLIENT_INFO" | sed -n 1p)
+CLIENTS=$(echo "$CLIENT_INFO" | sed -n 2p)
+HOSTS=$(echo "$CLIENT_INFO" | sed -n 3p)
 EXTRA="$EXTRA,\"clients\":\"$(clean "$CLIENT_COUNT")\",\"client_list\":\"$(clean "$CLIENTS")\",\"dhcp_hosts\":\"$(clean "${HOSTS:-}")\""
 
 # Connections opened by LAN clients right now, grouped as "proto/dport STATE[ UNREPLIED]=count":
