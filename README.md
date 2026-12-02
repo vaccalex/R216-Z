@@ -12,6 +12,33 @@ device (an EV wallbox) on a small data plan. The original reconnect patch is kep
   with hash verification and automatic rollback
 - Fixes and hardening of the reconnect loop (see [Changes to the reconnect script](#changes-to-the-reconnect-script))
 
+## Acknowledgements
+
+All of this stands on the work of **[cosote](https://github.com/cosote)**, who found a way to make the
+R216-Z reconnect by itself after a reboot or a resume from sleep (a bug of the stock firmware that
+makes the device useless when nobody is around to press a button), and then kept improving it: the
+reboot when internet is gone, the APN database update, SMS to email forwarding, and the lessons
+learned from a dead battery after years on power. The original README, with its credits to
+umbe1987 (Linux script), fazio91 (reconnect/reboot fix) and 1ras (APN database patch), is kept in
+full at the end of this file. Thank you!
+
+## Why these changes
+
+The modem sits in an underground garage and does one job: keeping an EV wallbox connected to its
+cloud, on a 1 GB/month SIM. Going to the garage, unplugging the modem and bringing it to a computer
+is the expensive operation, so every change aims at knowing what happens and acting on it from home.
+
+| Need | What was added |
+|---|---|
+| **Remote monitoring**: know at any time whether the modem is alive, connected and healthy, without going to the garage; the device is behind CGNAT and cannot be reached | Status pushed by the modem to Home Assistant every 5 minutes, online/offline and reboot alerts, notifications to the phone ([screenshots](#screenshots)) |
+| The modem was sometimes **found off** | Battery level and charging flag, reboot reason kept across reboots; fixed the daily reboot that fired ~5 minutes after every boot without network time; learned that dark LEDs mean power saving, not off |
+| Stay well **below the data plan** | Traffic since boot and per plan period, monthly projection, notification backoff and rate limit, measured and reduced size of each push |
+| **Weak signal** underground | History of RSRP/RSRQ/SNR, band and cell, to compare positions and antennas with data instead of guesses |
+| The **wallbox often went offline** while the modem was fine | Connected clients and their open connections in every push; TCP reset for connections killed by a mobile reconnect; DNS cache reload; `WIFI` command to force clients to reconnect |
+| **Maintenance without USB** | SMS commands, `UPDATE` with hash check and automatic rollback, `RUN` for one-off diagnostics with the output sent back |
+| A **Mac** instead of Windows | macOS installer and helpers |
+| Less exposed device | SSH closed by default, SMS commands bound to PIN and allowed numbers, secrets and personal settings outside git |
+
 The device is behind the operator's CGNAT, so nothing can connect to it: everything is initiated by
 the modem (HTTPS pushes) or by SMS.
 
@@ -144,6 +171,35 @@ Home Assistant restart can be lost silently.
 
 Useful additions built on top of it: a `utility_meter` aligned to the SIM plan period, a
 `derivative` of the traffic since boot to estimate the monthly consumption, alerts on thresholds.
+
+### Screenshots
+
+Anonymized (phone number, IP and MAC addresses, device names, cell identifiers and host name replaced
+in the page before capture); the Home Assistant UI is in Italian.
+
+<table>
+<tr>
+<td width="38%" valign="top"><img src="docs/ha-modem-card.png" alt="Modem section of the Home Assistant dashboard"></td>
+<td valign="top">
+
+**Dashboard section** built on the sensors: online state with operator, network type and internet
+check; signal bars with RSRP and SNR; traffic in the SIM plan period against the threshold, with
+the projection at renewal; connected clients; band and cell; battery; last reboot reason;
+48 h of RSRP and SNR; 72 h of traffic and projection.
+
+The jump at the end of the signal graphs is the modem being carried out of the underground garage:
+from about -124 to -108 dBm.
+
+</td>
+</tr>
+</table>
+
+**History over three days**: the modem stays connected the whole time while the wallbox (`Status`)
+drops out of its cloud for hours ("Non disponibile" = unavailable); meanwhile the modem moves between
+LTE band 20 and other bands with RSRP around -120/-126 dBm. This is the kind of evidence that showed
+the wallbox outages were not caused by the modem going offline.
+
+![History of modem online state, wallbox status, band and RSRP](docs/ha-history.png)
 
 ## Data usage
 
