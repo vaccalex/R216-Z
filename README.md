@@ -39,6 +39,9 @@ is the expensive operation, so every change aims at knowing what happens and act
 | A **Mac** instead of Windows | macOS installer and helpers |
 | Less exposed device | SSH closed by default, SMS commands bound to PIN and allowed numbers, secrets and personal settings outside git |
 
+**Branches**: `main` is this version; `master` mirrors the original project; `pr/*` branches hold
+single changes proposed upstream.
+
 The device is behind the operator's CGNAT, so nothing can connect to it: everything is initiated by
 the modem (HTTPS pushes) or by SMS.
 
