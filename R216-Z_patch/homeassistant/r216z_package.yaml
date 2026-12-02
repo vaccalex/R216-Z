@@ -179,7 +179,7 @@ automation:
         entity_id: sensor.r216_z_ultimo_reboot
     conditions:
       - condition: template
-        value_template: "{{ trigger.from_state is not none and trigger.from_state.state not in ['unknown', 'unavailable'] and trigger.to_state.state != 'n/d' }}"
+        value_template: "{{ trigger.from_state is not none and trigger.from_state.state not in ['unknown', 'unavailable'] and trigger.to_state.state not in ['n/d', 'unknown', 'unavailable'] }}"
     actions:
       - action: notify.notify
         data:
