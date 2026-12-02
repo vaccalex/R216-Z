@@ -16,7 +16,8 @@ Donations are welcome :)<br>
 
 ## Installation
 Just USB connect the R216-Z to your Windows computer, connect to it's WLAN and launch R216-Z_patch.bat <a href="https://github.com/cosote/R216-Z/archive/refs/tags/R216-Z_patch_v0.2.zip"><img valign="bottom" src="https://img.shields.io/github/downloads/cosote/R216-Z/total"></a> to push the patch to the device.
-With R216-Z_patch.bat remove, you can un-install the patch again. Ensure you have setup **admin** as your administrative password of the R216-Z device (that is the default password).
+On macOS, install adb with `brew install --cask android-platform-tools` and run `./R216-Z_patch_macos.sh` instead (same steps; `./R216-Z_patch_macos.sh adb` only enables ADB). With the USB cable connected, the Mac usually reaches 192.168.0.1 through the modem's USB network interface, so joining its WLAN is not needed.
+With R216-Z_patch.bat remove (or R216-Z_patch_macos.sh remove), you can un-install the patch again. Ensure you have setup **admin** as your administrative password of the R216-Z device (that is the default password).
 
 The script runs as a background process on the R216-Z device and checks every 5 Seconds if it was rebootet or resumed from sleep and initiates then CONNECT_NETWORK command if it is disconnected. Please reboot the R216-Z device after you've pushed it.
 It also checks every 2 Minutes for network connection and initiates a connect, if not connected. If internet becomes unavailable for 15 Minutes, the device reboots (or every 45 Minutes, when it never had internet access since boot).
